@@ -9,8 +9,11 @@
 ## Features
 
 - 视频播放
+- 音频播放
 - PyAV 解码
 - NumPy 处理帧数据
+- PortAudio音频播放
+- QtPy提供GUI
 
 ## Requirements
 
@@ -39,7 +42,7 @@ Linux 下也能跑，建议直接跑源码，成品限制比较多。
 - Python 3.12
 - pip
 - PyInstaller
-- PyAV、NumPy
+- PyAV、NumPy，PortAudio，Qt
 
 PyAV 正常装 wheel 即可，不需要自己编译 FFmpeg。  
 只有装源码包时才需要 C 编译器：
