@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-DVB.py  —  NEKOPARA 风格 MP4 播放器
+PyAV(FFmpeg) core / AIGC Python for Win64
+作者：DeepSeek Tongyi Qianwen Variapieabe5171
+版本：1.3.0（Worker 类拆分 + 后缀白名单 + 切音频清画面 + 音频背压）
+
 后端：PyAV (FFmpeg) + sounddevice (音频)
 界面：PyQt5
 """
@@ -20,7 +23,14 @@ from PyQt5.QtWidgets import (
     QFrame, QMenuBar, QMenu, QAction, QMessageBox
 )
 from PyQt5.QtCore import Qt, QTimer, QUrl
-from PyQt5.QtGui import QImage, QPixmap, QDesktopServices
+from PyQt5.QtGui import QImage, QPixmap, QDesktopServices, QIcon
+
+
+# ============================================================
+# 后缀白名单
+# ============================================================
+VIDEO_EXTS = {".mp4", ".avi", ".mkv", ".mov", ".webm"}
+AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".m4a", ".wav", ".aac", ".wma", ".opus"}
 
 
 # ============================================================
@@ -45,9 +55,7 @@ LANG = {
         "menu_hotkey":  "快捷键",
         "menu_help":    "说明",
         "menu_about":   "关于",
-        "menu_home":    "作者主页",
-        "menu_bili":    "B站主页",
-        "menu_github":  "GitHub",
+        "menu_version": "版本资讯",
         "btn_open":     "打开文件",
         "btn_play":     "播放",
         "btn_pause":    "暂停",
@@ -60,6 +68,7 @@ LANG = {
         "status_adding": "已添加 {} 个文件",
         "status_playing":"正在播放: {}",
         "about_text":   "大聪明播放器 (PyAV 后端)\nKIRIKIRI风格\n基于 DeepSeek Tongyi Qianwen 编写",
+        "help_text":    "如果你需要帮助的话，其实这个应该你会用吧",
         "setting_title":      "设置",
         "setting_vol_up":     "增大音量",
         "setting_vol_down":   "减小音量",
@@ -81,7 +90,9 @@ LANG = {
         "msg_unmuted":        "已取消静音",
         "msg_vol_up":         "音量增大: {}%",
         "msg_vol_down":       "音量减小: {}%",
-        "file_filter":        "视频文件 (*.mp4 *.avi *.mkv);;音频文件 (*.flac *.ogg *.mp3);;所有文件 (*.*)",
+        # 两段式，无 "All Files (*)"
+        "file_filter":        "视频文件 (*.mp4 *.avi *.mkv *.mov *.webm);;音频文件 (*.mp3 *.flac *.ogg *.m4a *.wav *.aac *.wma *.opus)",
+        "msg_unsupported":    "不支持的文件类型：{}",
     },
     "en": {
         "title":        "Smart Player - Kirikiri Style",
@@ -101,9 +112,7 @@ LANG = {
         "menu_hotkey":  "Hotkeys",
         "menu_help":    "Help",
         "menu_about":   "About",
-        "menu_home":    "Author Home",
-        "menu_bili":    "Bilibili",
-        "menu_github":  "GitHub",
+        "menu_version": "Version Info",
         "btn_open":     "Open",
         "btn_play":     "Play",
         "btn_pause":    "Pause",
@@ -116,6 +125,7 @@ LANG = {
         "status_adding": "Added {} file(s)",
         "status_playing":"Playing: {}",
         "about_text":   "Smart Player (PyAV backend)\nKIRIKIRI style\nBased on DeepSeek Tongyi Qianwen",
+        "help_text":    "If you need help, you should be able to figure it out yourself",
         "setting_title":      "Settings",
         "setting_vol_up":     "Volume Up",
         "setting_vol_down":   "Volume Down",
@@ -137,7 +147,8 @@ LANG = {
         "msg_unmuted":        "Unmuted",
         "msg_vol_up":         "Volume up: {}%",
         "msg_vol_down":       "Volume down: {}%",
-        "file_filter":        "Video (*.mp4 *.avi *.mkv);;Audio (*.flac *.ogg *.mp3);;All Files (*.*)",
+        "file_filter":        "Video (*.mp4 *.avi *.mkv *.mov *.webm);;Audio (*.mp3 *.flac *.ogg *.m4a *.wav *.aac *.wma *.opus)",
+        "msg_unsupported":    "Unsupported file type: {}",
     },
 }
 
@@ -149,7 +160,7 @@ PLACEHOLDER_LINKS = {
 
 
 # ============================================================
-# 音频播放线程（sounddevice 是阻塞写，放独立线程里）
+# 音频播放线程（sounddevice 回调驱动）
 # ============================================================
 class AudioPlayer(threading.Thread):
     def __init__(self):
@@ -160,10 +171,10 @@ class AudioPlayer(threading.Thread):
         self.running = True
         self.volume = 0.8
         self.paused = False
+        self.played_seconds = 0.0
         self._start_stream()
 
     def _start_stream(self):
-        # 先用默认采样率开一个流，拿到实际参数后再改
         self.stream = sd.OutputStream(
             samplerate=48000, channels=2, dtype='float32',
             callback=self._callback, blocksize=1024
@@ -175,7 +186,6 @@ class AudioPlayer(threading.Thread):
             if self.paused or len(self.buffer) == 0:
                 outdata.fill(0)
                 return
-            # 从 buffer 里取数据
             need = frames
             chunk = []
             while need > 0 and self.buffer:
@@ -193,7 +203,6 @@ class AudioPlayer(threading.Thread):
             else:
                 data = np.zeros((frames, 2), dtype='float32')
 
-            # 补齐 / 截断到 frames
             if len(data) < frames:
                 pad = np.zeros((frames - len(data), 2), dtype='float32')
                 data = np.concatenate([data, pad], axis=0)
@@ -201,13 +210,12 @@ class AudioPlayer(threading.Thread):
                 data = data[:frames]
 
             outdata[:] = np.clip(data * self.volume, -1.0, 1.0)
+            self.played_seconds += frames / self.stream.samplerate
 
     def push(self, samples):
-        """samples: numpy float32 形状 (N, 2)"""
         samples = np.ascontiguousarray(samples, dtype=np.float32)
         with self.lock:
-            # 缓冲满时丢最旧块(滑动窗口), 保证音频连续; 不能整块丢弃新数据, 否则会造成爆裂/撕裂声
-            while len(self.buffer) > 240:  # 大约 5 秒音频
+            while len(self.buffer) > 240:
                 self.buffer.pop(0)
             self.buffer.append(samples)
 
@@ -220,6 +228,7 @@ class AudioPlayer(threading.Thread):
     def clear(self):
         with self.lock:
             self.buffer.clear()
+            self.played_seconds = 0.0
 
     def stop(self):
         self.running = False
@@ -228,6 +237,190 @@ class AudioPlayer(threading.Thread):
             self.stream.close()
         except Exception:
             pass
+
+
+# ============================================================
+# 纯音频解码 Worker（独立类，与视频零共用）
+# ============================================================
+class AudioOnlyWorker(threading.Thread):
+    def __init__(self, file_path, start_time, audio, stop_evt, on_end):
+        super().__init__(daemon=True)
+        self.file_path = file_path
+        self.start_time = start_time
+        self.audio = audio
+        self.stop_evt = stop_evt
+        self.on_end = on_end
+
+    def run(self):
+        try:
+            container = av.open(self.file_path)
+            a_stream = container.streams.audio[0] if container.streams.audio else None
+            if a_stream is None:
+                return
+
+            if self.start_time > 0:
+                offset = int(self.start_time * av.time_base)
+                container.seek(offset, backward=True)
+
+            resampler = av.AudioResampler(format='fltp', layout='stereo', rate=48000)
+
+            for packet in container.demux(a_stream):
+                if self.stop_evt.is_set():
+                    break
+                if packet.stream != a_stream:
+                    continue
+                for frame in packet.decode():
+                    if self.stop_evt.is_set():
+                        return
+                    for rframe in resampler.resample(frame):
+                        arr = rframe.to_ndarray()
+                        if arr.ndim == 1:
+                            arr = arr.reshape(-1, 1)
+                        if arr.shape[0] in (1, 2) and arr.shape[1] not in (1, 2):
+                            arr = arr.T
+                        if arr.shape[1] == 1:
+                            arr = np.repeat(arr, 2, axis=1)
+                        arr = np.clip(arr, -1.0, 1.0)
+                        arr = np.ascontiguousarray(arr, dtype=np.float32)
+
+                        # 背压
+                        while not self.stop_evt.is_set():
+                            with self.audio.lock:
+                                backlog = len(self.audio.buffer)
+                            if backlog < 40:
+                                break
+                            time.sleep(0.005)
+                        if self.stop_evt.is_set():
+                            return
+                        self.audio.push(arr)
+
+            # 等待 buffer 播完（带超时）
+            wait_start = time.time()
+            while not self.stop_evt.is_set():
+                if not self.audio.buffer:
+                    break
+                if time.time() - wait_start > 30:
+                    break
+                time.sleep(0.1)
+
+            if not self.stop_evt.is_set() and self.on_end is not None:
+                self.on_end()
+
+        except Exception as e:
+            print("纯音频解码异常:", e, flush=True)
+
+
+# ============================================================
+# 视频+音频解码 Worker（独立类）
+# 用单元素 list 传引用，避免直接持有 MediaPlayer
+# ============================================================
+class VideoWorker(threading.Thread):
+    def __init__(self, file_path, start_time, audio, stop_evt,
+                 pending_lock, pending_ref, max_pending,
+                 frame_ref, start_time_ref, fps, on_end):
+        super().__init__(daemon=True)
+        self.file_path = file_path
+        self.start_time = start_time
+        self.audio = audio
+        self.stop_evt = stop_evt
+        self.pending_lock = pending_lock
+        self.pending_ref = pending_ref
+        self.max_pending = max_pending
+        self.frame_ref = frame_ref
+        self.start_time_ref = start_time_ref
+        self.fps = fps
+        self.on_end = on_end
+
+    def run(self):
+        try:
+            container = av.open(self.file_path)
+            v_stream = container.streams.video[0] if container.streams.video else None
+            if v_stream is not None:
+                v_stream.thread_type = 'AUTO'
+            a_stream = container.streams.audio[0] if container.streams.audio else None
+
+            if self.start_time > 0:
+                offset = int(self.start_time * av.time_base)
+                container.seek(offset, backward=True)
+
+            resampler = None
+            if a_stream is not None:
+                resampler = av.AudioResampler(format='fltp', layout='stereo', rate=48000)
+
+            demux_streams = [s for s in [v_stream, a_stream] if s is not None]
+            if not demux_streams:
+                return
+
+            for packet in container.demux(*demux_streams):
+                if self.stop_evt.is_set():
+                    break
+
+                # 音频
+                if a_stream and packet.stream == a_stream:
+                    for frame in packet.decode():
+                        if resampler:
+                            for rframe in resampler.resample(frame):
+                                arr = rframe.to_ndarray()
+                                if arr.ndim == 1:
+                                    arr = arr.reshape(-1, 1)
+                                if arr.shape[0] in (1, 2) and arr.shape[1] not in (1, 2):
+                                    arr = arr.T
+                                if arr.shape[1] == 1:
+                                    arr = np.repeat(arr, 2, axis=1)
+                                arr = np.clip(arr, -1.0, 1.0)
+                                arr = np.ascontiguousarray(arr, dtype=np.float32)
+
+                                while not self.stop_evt.is_set():
+                                    with self.audio.lock:
+                                        backlog = len(self.audio.buffer)
+                                    if backlog < 40:
+                                        break
+                                    time.sleep(0.005)
+                                if self.stop_evt.is_set():
+                                    return
+                                self.audio.push(arr)
+                    continue
+
+                # 视频
+                if v_stream is None or packet.stream != v_stream:
+                    continue
+                for frame in packet.decode():
+                    if self.stop_evt.is_set():
+                        return
+
+                    while True:
+                        with self.pending_lock:
+                            if self.pending_ref[0] < self.max_pending:
+                                break
+                        if self.stop_evt.is_set():
+                            return
+                        time.sleep(0.005)
+
+                    img = frame.to_ndarray(format='rgb24')
+                    with self.pending_lock:
+                        self.pending_ref[0] += 1
+                    self.frame_ref[0] = (img, frame.width, frame.height)
+
+                    target = self.start_time_ref[0] + (
+                        frame.pts * float(v_stream.time_base) if frame.pts else 0)
+                    now = time.time()
+                    sleep = target - now
+                    if sleep > 0:
+                        time.sleep(min(sleep, 0.05))
+
+            wait_start = time.time()
+            while not self.stop_evt.is_set():
+                if not self.audio.buffer:
+                    break
+                if time.time() - wait_start > 30:
+                    break
+                time.sleep(0.1)
+
+            if not self.stop_evt.is_set() and self.on_end is not None:
+                self.on_end()
+
+        except Exception as e:
+            print("视频解码异常:", e, flush=True)
 
 
 # ============================================================
@@ -247,28 +440,37 @@ class MediaPlayer(QMainWindow):
         self.audio = AudioPlayer()
         self.muted = False
         self._prev_volume = self.volume
-        self.aspect_ratio = None        # None = 自适应, "4:3", "16:9"
-        self.hotkeys_enabled = True     # 快捷键默认启用
+        self.aspect_ratio = None
+        self.hotkeys_enabled = True
         self.decode_thread = None
         self.decode_stop = threading.Event()
-        self._pending = 0           # 已解码但还没显示的帧数
+        self._pending = 0
         self._pending_lock = threading.Lock()
-        self._max_pending = 60       # 最多领先主线程 2 帧
+        self._max_pending = 60
+        self.is_audio_only = False
+        self.has_video = False
+        self.fps = 25.0
+
+        # Worker 用的引用（单元素 list）
+        self._pending_ref = [0]
+        self._current_frame_ref = [None]
+        self._start_time_ref = [0.0]
 
         self.setGeometry(100, 100, 1000, 700)
         self.setFocusPolicy(Qt.StrongFocus)
+        icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")
+        if os.path.exists(icon_path):
+            self.setWindowIcon(QIcon(icon_path))
         self.setStyleSheet(self.get_win32_style())
 
         self.setup_menu()
         self.setup_ui()
         self.apply_language()
 
-        # 画面刷新定时器
         self.frame_timer = QTimer()
         self.frame_timer.timeout.connect(self._poll_frame)
         self.frame_timer.start(30)
 
-        # 进度条定时器
         self.progress_timer = QTimer()
         self.progress_timer.timeout.connect(self.update_progress)
         self.progress_timer.start(200)
@@ -349,7 +551,6 @@ class MediaPlayer(QMainWindow):
         self.a_size  = QAction("", self)
         self.a_size.triggered.connect(self.set_window_mode)
 
-        # 宽高比 → 子菜单
         self.m_ratio = QMenu("")
         self.a_ratio_43  = QAction("", self)
         self.a_ratio_43.triggered.connect(lambda: self.set_aspect_ratio("4:3"))
@@ -381,20 +582,10 @@ class MediaPlayer(QMainWindow):
         self.a_about = QAction("", self)
         self.a_about.triggered.connect(self.show_about)
         self.m_help.addAction(self.a_about)
-        self.m_help.addSeparator()
 
-        self.a_home = QAction("", self)
-        self.a_home.triggered.connect(lambda: self.open_url(AUTHOR_HOME))
-        self.m_help.addAction(self.a_home)
-        self.m_help.addSeparator()
-
-        self.a_bili   = QAction("", self)
         self.a_github = QAction("", self)
-        self.a_bili.triggered.connect(
-            lambda: self.open_url(PLACEHOLDER_LINKS["bili"]))
         self.a_github.triggered.connect(
             lambda: self.open_url(PLACEHOLDER_LINKS["github"]))
-        self.m_help.addAction(self.a_bili)
         self.m_help.addAction(self.a_github)
 
     # --------------------------------------------------------
@@ -410,7 +601,6 @@ class MediaPlayer(QMainWindow):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(5)
 
-        # 左：播放列表
         left_panel = QWidget()
         left_panel.setMaximumWidth(250)
         left_layout = QVBoxLayout(left_panel)
@@ -433,7 +623,6 @@ class MediaPlayer(QMainWindow):
         left_layout.addWidget(self.btn_add)
         left_layout.addWidget(self.btn_clear)
 
-        # 右：视频 + 控制
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(0, 0, 0, 0)
@@ -486,7 +675,6 @@ class MediaPlayer(QMainWindow):
 
         outer.addLayout(main_layout, 1)
 
-        # 底部条
         self.bottom_bar = QWidget()
         self.bottom_bar.setFixedHeight(26)
         self.bottom_bar.setStyleSheet("""
@@ -525,7 +713,6 @@ class MediaPlayer(QMainWindow):
         t = self.tr
         self.setWindowTitle(t("title"))
 
-        # 标题 + action，用 getattr 兜底，缺哪个都不崩
         for attr, key in [
             ("m_file", "menu_file"), ("m_screen", "menu_screen"),
             ("m_lang", "menu_lang"), ("m_tools", "menu_tools"),
@@ -541,8 +728,7 @@ class MediaPlayer(QMainWindow):
             ("a_size", "menu_size"),
             ("a_lang_zh", "menu_lang_zh"), ("a_lang_en", "menu_lang_en"),
             ("a_setting", "menu_setting"), ("a_hotkey", "menu_hotkey"),
-            ("a_about", "menu_about"), ("a_home", "menu_home"),
-            ("a_bili", "menu_bili"), ("a_github", "menu_github"),
+            ("a_about", "menu_about"), ("a_github", "menu_version"),
         ]:
             obj = getattr(self, attr, None)
             if obj is not None:
@@ -558,13 +744,27 @@ class MediaPlayer(QMainWindow):
             if obj is not None:
                 obj.setText(t(key))
 
-        # 子菜单和子项
         if hasattr(self, 'm_ratio'):
             self.m_ratio.setTitle(t("menu_ratio"))
         if hasattr(self, 'a_ratio_43'):
             self.a_ratio_43.setText(t("ratio_43"))
         if hasattr(self, 'a_ratio_169'):
             self.a_ratio_169.setText(t("ratio_169"))
+
+    # --------------------------------------------------------
+    # 后缀校验 + 分流判定
+    # --------------------------------------------------------
+    def _ext_allowed(self, path):
+        ext = os.path.splitext(path)[1].lower()
+        return ext in AUDIO_EXTS or ext in VIDEO_EXTS
+
+    def _is_audio_only(self, file_path, v_stream):
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext in AUDIO_EXTS:
+            return True
+        if v_stream is None:
+            return True
+        return False
 
     # --------------------------------------------------------
     # 播放核心
@@ -577,146 +777,105 @@ class MediaPlayer(QMainWindow):
         self.audio.clear()
         with self._pending_lock:
             self._pending = 0
+        self._pending_ref[0] = 0
+        self._current_frame_ref[0] = None
 
     def _start_decode(self, file_path, start_time=0.0):
         self._stop_decode()
         self.decode_stop.clear()
 
-        # 读元信息
+        # === 立即清空画面（av.open 之前），防止切音频残留旧帧 ===
+        self.video_label.clear()
+        self.video_label.setStyleSheet(
+            "background-color: black; border: 1px solid #A0A0A0;")
+        self.video_label.setText("")
+        self._current_frame_ref[0] = None
+        with self._pending_lock:
+            self._pending = 0
+        self._pending_ref[0] = 0
+
+        # 读元信息（只在这里打开一次，读完即关）
+        v_stream = None
+        a_stream = None
         try:
             container = av.open(file_path)
-            v_stream = container.streams.video[0]
-            v_stream.thread_type = 'AUTO'
+            v_stream = container.streams.video[0] if container.streams.video else None
+            if v_stream is not None:
+                v_stream.thread_type = 'AUTO'
             a_stream = container.streams.audio[0] if container.streams.audio else None
             self.duration = float(container.duration) / av.time_base if container.duration else 0.0
-            self.fps = float(v_stream.average_rate) if v_stream.average_rate else 25.0
+            self.fps = float(v_stream.average_rate) if (v_stream and v_stream.average_rate) else 25.0
+            self.has_video = v_stream is not None
         except Exception as e:
             QMessageBox.critical(self, "错误", f"打开失败:\n{e}")
             return
+        finally:
+            try:
+                container.close()
+            except Exception:
+                pass
+
+        # 分流标记
+        self.is_audio_only = self._is_audio_only(file_path, v_stream)
+
+        # 纯音频：画面显示提示（已在上面清空过）
+        if self.is_audio_only:
+            self.video_label.setText("♪ Audio Only")
+            self.video_label.setStyleSheet(
+                "background-color: #1a1a2e; color: #e0e0e0; "
+                "border: 1px solid #A0A0A0; font-size: 24px;")
 
         self.start_time = time.time() - start_time
+        self._start_time_ref[0] = self.start_time
         self.is_playing = True
         self.audio.set_pause(False)
         self.audio.clear()
 
-        self.decode_thread = threading.Thread(
-            target=self._decode_loop,
-            args=(file_path, start_time),
-            daemon=True
-        )
+        on_end = lambda: QTimer.singleShot(0, self.on_media_end)
+
+        # === 按分流标记起 Worker ===
+        if self.is_audio_only:
+            self.decode_thread = AudioOnlyWorker(
+                file_path, start_time, self.audio,
+                self.decode_stop, on_end)
+        else:
+            self.decode_thread = VideoWorker(
+                file_path, start_time, self.audio, self.decode_stop,
+                self._pending_lock, self._pending_ref, self._max_pending,
+                self._current_frame_ref, self._start_time_ref,
+                self.fps, on_end)
         self.decode_thread.start()
 
-    def _decode_loop(self, file_path, start_time):
-        try:
-            container = av.open(file_path)
-            v_stream = container.streams.video[0]
-            v_stream.thread_type = 'AUTO'
-            a_stream = container.streams.audio[0] if container.streams.audio else None
-
-            # seek
-            if start_time > 0:
-                offset = int(start_time * av.time_base)
-                container.seek(offset, backward=True)
-
-            # 音频重采样器
-            resampler = None
-            if a_stream is not None:
-                resampler = av.AudioResampler(
-                    format='fltp', layout='stereo', rate=48000)
-
-            # 视频帧率控制
-            frame_interval = 1.0 / self.fps
-            last_frame_time = 0.0
-
-            for packet in container.demux(v_stream, a_stream):
-                if self.decode_stop.is_set():
-                    break
-
-                # 跳过不在本次 decode 里的流
-                if a_stream and packet.stream == a_stream:
-                    for frame in packet.decode():
-                        if resampler:
-                            for rframe in resampler.resample(frame):
-                                arr = rframe.to_ndarray()  # fltp 平面布局: (channels, N)
-                                if arr.ndim == 1:                   # 兼容单声道 (N,)
-                                    arr = arr.reshape(-1, 1)
-                                if arr.shape[0] in (1, 2) and arr.shape[1] not in (1, 2):
-                                    arr = arr.T                     # 平面 (C,N) -> 交织 (N,C)
-                                if arr.shape[1] == 1:               # 单声道补成双声道
-                                    arr = np.repeat(arr, 2, axis=1)
-                                arr = np.clip(arr, -1.0, 1.0)       # 限幅: 消除溢出削顶造成的爆音
-                                arr = np.ascontiguousarray(arr, dtype=np.float32)
-                                self.audio.push(arr)
-                    continue
-                if packet.stream != v_stream:
-                 continue
-                for frame in packet.decode():
-                    if self.decode_stop.is_set():
-                        return
-
-                    # === 限流：如果主线程还没消费掉上一帧，就等 ===
-                    while True:
-                        with self._pending_lock:
-                            if self._pending < self._max_pending:
-                                break
-                        if self.decode_stop.is_set():
-                            return
-                        time.sleep(0.005)
-
-                    img = frame.to_ndarray(format='rgb24')
-                    with self._pending_lock:
-                        self._pending += 1
-                    self._current_frame = (img, frame.width, frame.height)
-
-                    # 按 PTS 等一等，让画面节奏对
-                    target = self.start_time + (frame.pts * float(v_stream.time_base) if frame.pts else 0)
-                    now = time.time()
-                    sleep = target - now
-                    if sleep > 0:
-                        time.sleep(min(sleep, 0.05))
-
-            # 播放结束
-            while not self.decode_stop.is_set():
-                if not self.audio.buffer:
-                    break
-                time.sleep(0.1)
-
-            if not self.decode_stop.is_set():
-                QTimer.singleShot(0, self.on_media_end)
-
-        except Exception as e:
-            print("解码异常:", e, flush=True)
-
+    # --------------------------------------------------------
     def _poll_frame(self):
-        if not hasattr(self, "_current_frame") or self._current_frame is None:
-            return
         if not self.is_playing:
             return
-        img, w, h = self._current_frame
+        item = self._current_frame_ref[0]
+        if item is None:
+            return
+        img, w, h = item
 
-        # === 通知解码线程：我消费掉一帧了 ===
         with self._pending_lock:
             if self._pending > 0:
                 self._pending -= 1
+        self._pending_ref[0] = self._pending
+
         qimg = QImage(img.data, w, h, 3 * w, QImage.Format_RGB888)
         label_size = self.video_label.size()
 
         if self.aspect_ratio == "4:3":
-            # 按 4:3 裁切显示区域
             target_w = label_size.height() * 4 // 3
             target_h = label_size.height()
             if target_w > label_size.width():
                 target_w = label_size.width()
                 target_h = label_size.width() * 3 // 4
         elif self.aspect_ratio == "16:9":
-            # 按 16:9 裁切显示区域
             target_w = label_size.height() * 16 // 9
             target_h = label_size.height()
             if target_w > label_size.width():
                 target_w = label_size.width()
                 target_h = label_size.width() * 9 // 16
         else:
-            # 自适应：保持原始比例
             pix = QPixmap.fromImage(qimg).scaled(
                 label_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             self.video_label.setPixmap(pix)
@@ -734,8 +893,16 @@ class MediaPlayer(QMainWindow):
             self, self.tr("menu_open"), "",
             self.tr("file_filter"))
         if file_path:
+            if not self._ext_allowed(file_path):
+                QMessageBox.warning(self, "拒绝",
+                                    self.tr("msg_unsupported").format(file_path))
+                return
             self.current_file = file_path
             self._start_decode(file_path, 0.0)
+            if not self.is_audio_only:
+                self.video_label.setText("")
+                self.video_label.setStyleSheet(
+                    "background-color: black; border: 1px solid #A0A0A0;")
             self.bottom_text.setText(
                 self.tr("status_loaded").format(os.path.basename(file_path)))
             items = [self.playlist.item(i).text()
@@ -747,16 +914,28 @@ class MediaPlayer(QMainWindow):
         files, _ = QFileDialog.getOpenFileNames(
             self, self.tr("menu_add"), "",
             self.tr("file_filter"))
+        added = 0
         for f in files:
+            if not self._ext_allowed(f):
+                continue
             self.playlist.addItem(f)
+            added += 1
         self.bottom_text.setText(
-            self.tr("status_adding").format(len(files)))
+            self.tr("status_adding").format(added))
 
     def play_selected(self, item):
         file_path = item.text()
         if os.path.exists(file_path):
+            if not self._ext_allowed(file_path):
+                QMessageBox.warning(self, "拒绝",
+                                    self.tr("msg_unsupported").format(file_path))
+                return
             self.current_file = file_path
             self._start_decode(file_path, 0.0)
+            if not self.is_audio_only:
+                self.video_label.setText("")
+                self.video_label.setStyleSheet(
+                    "background-color: black; border: 1px solid #A0A0A0;")
             self.bottom_text.setText(
                 self.tr("status_playing").format(os.path.basename(file_path)))
 
@@ -765,6 +944,7 @@ class MediaPlayer(QMainWindow):
             self.is_playing = True
             self.audio.set_pause(False)
             self.start_time = time.time() - self.pause_time
+            self._start_time_ref[0] = self.start_time
 
     def pause(self):
         if self.is_playing:
@@ -776,6 +956,12 @@ class MediaPlayer(QMainWindow):
         self.is_playing = False
         self._stop_decode()
         self.video_label.clear()
+        self.video_label.setStyleSheet(
+            "background-color: black; border: 1px solid #A0A0A0;")
+        self._current_frame_ref[0] = None
+        with self._pending_lock:
+            self._pending = 0
+        self._pending_ref[0] = 0
         self.time_slider.setValue(0)
         self.time_label.setText("00:00 / 00:00")
 
@@ -796,7 +982,7 @@ class MediaPlayer(QMainWindow):
     def update_progress(self):
         if not self.is_playing or self.duration <= 0:
             return
-        elapsed = time.time() - self.start_time
+        elapsed = self.audio.played_seconds
         if elapsed < 0:
             elapsed = 0
         if elapsed > self.duration:
@@ -825,30 +1011,22 @@ class MediaPlayer(QMainWindow):
         self.bottom_text.setText("TODO")
 
     # --------------------------------------------------------
-    # 全屏 / 窗口 / 宽高比
-    # --------------------------------------------------------
     def toggle_fullscreen(self):
-        """切换到全屏模式"""
         if self.isFullScreen():
             self.showNormal()
         else:
             self.showFullScreen()
 
     def set_window_mode(self):
-        """切换到窗口模式"""
         if self.isFullScreen():
             self.showNormal()
 
     def set_aspect_ratio(self, ratio):
-        """切换宽高比 (4:3 / 16:9)"""
         self.aspect_ratio = ratio
         self.bottom_text.setText(self.tr("msg_ratio_set").format(ratio))
 
     # --------------------------------------------------------
-    # 设置弹窗
-    # --------------------------------------------------------
     def show_settings(self):
-        """显示设置对话框：禁用/启用快捷键、增大/减小音量"""
         from PyQt5.QtWidgets import QDialog, QVBoxLayout, QPushButton, QLabel
 
         dlg = QDialog(self)
@@ -863,7 +1041,6 @@ class MediaPlayer(QMainWindow):
 
         btn_style = "font-size: 13px; padding: 8px; min-width: 200px;"
 
-        # 禁用快捷键
         btn_disable = QPushButton(self.tr("setting_disable_hk"))
         btn_disable.setStyleSheet(btn_style)
         def on_disable_hk():
@@ -872,7 +1049,6 @@ class MediaPlayer(QMainWindow):
         btn_disable.clicked.connect(on_disable_hk)
         layout.addWidget(btn_disable, alignment=Qt.AlignCenter)
 
-        # 启用快捷键
         btn_enable = QPushButton(self.tr("setting_enable_hk"))
         btn_enable.setStyleSheet(btn_style)
         def on_enable_hk():
@@ -881,7 +1057,6 @@ class MediaPlayer(QMainWindow):
         btn_enable.clicked.connect(on_enable_hk)
         layout.addWidget(btn_enable, alignment=Qt.AlignCenter)
 
-        # 增大音量
         btn_vol_up = QPushButton(self.tr("setting_vol_up"))
         btn_vol_up.setStyleSheet(btn_style)
         def on_vol_up():
@@ -893,7 +1068,6 @@ class MediaPlayer(QMainWindow):
         btn_vol_up.clicked.connect(on_vol_up)
         layout.addWidget(btn_vol_up, alignment=Qt.AlignCenter)
 
-        # 减小音量
         btn_vol_down = QPushButton(self.tr("setting_vol_down"))
         btn_vol_down.setStyleSheet(btn_style)
         def on_vol_down():
@@ -905,7 +1079,6 @@ class MediaPlayer(QMainWindow):
         btn_vol_down.clicked.connect(on_vol_down)
         layout.addWidget(btn_vol_down, alignment=Qt.AlignCenter)
 
-        # 关闭按钮
         btn_close = QPushButton("OK")
         btn_close.clicked.connect(dlg.close)
         layout.addWidget(btn_close, alignment=Qt.AlignCenter)
@@ -913,10 +1086,7 @@ class MediaPlayer(QMainWindow):
         dlg.exec_()
 
     # --------------------------------------------------------
-    # 快捷键弹窗
-    # --------------------------------------------------------
     def show_hotkeys(self):
-        """显示快捷键说明对话框"""
         from PyQt5.QtWidgets import QDialog, QVBoxLayout, QLabel, QPushButton
 
         dlg = QDialog(self)
@@ -953,8 +1123,6 @@ class MediaPlayer(QMainWindow):
         dlg.exec_()
 
     # --------------------------------------------------------
-    # 键盘快捷键
-    # --------------------------------------------------------
     def keyPressEvent(self, event):
         key = event.key()
         if self.hotkeys_enabled:
@@ -973,14 +1141,12 @@ class MediaPlayer(QMainWindow):
             elif key == Qt.Key_D:
                 self.volume_down()
                 return
-        # Esc 始终可用：退出全屏
         if key == Qt.Key_Escape and self.isFullScreen():
             self.showNormal()
             return
         super().keyPressEvent(event)
 
     def toggle_mute(self):
-        """切换静音"""
         if self.muted:
             self.muted = False
             self.volume = self._prev_volume
@@ -997,7 +1163,6 @@ class MediaPlayer(QMainWindow):
             self.bottom_text.setText(self.tr("msg_muted"))
 
     def volume_up(self):
-        """音量增大（+10%）"""
         if self.muted:
             self.toggle_mute()
         self.volume = min(500, self.volume + 10)
@@ -1006,7 +1171,6 @@ class MediaPlayer(QMainWindow):
         self.volume_label.setText("🔊")
 
     def volume_down(self):
-        """音量减小（-10%）"""
         if self.muted:
             self.toggle_mute()
         self.volume = max(0, self.volume - 10)
