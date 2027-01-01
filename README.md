@@ -68,5 +68,7 @@ Linux 下也能跑，建议直接跑源码，成品限制比较多。
 PyAV 正常装 wheel 即可，不需要自己编译 FFmpeg。  
 只有装源码包时才需要 C 编译器：
 
+如果需要减少体积请自行使用UPX打包。
+
 - Windows：Visual Studio Build Tools（勾选“使用 C++ 的桌面开发”）
 - Linux：`build-essential`（Debian/Ubuntu）
